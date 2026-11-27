@@ -5,6 +5,7 @@
   let applying = false;
   let saveTimer = null;
   let statusNode = null;
+  let dirty = false;
 
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -26,11 +27,7 @@
   }
 
   function readDraft() {
-    const messages = capture?.messages || [];
-    const selectedIds = [];
-    document.querySelectorAll('.message-card input[type="checkbox"]').forEach((checkbox, index) => {
-      if (checkbox.checked && messages[index]?.id) selectedIds.push(messages[index].id);
-    });
+    const selectedIds = globalThis.RockwellPreviewSelection?.getSelectedIds?.() || [];
     return {
       captureId: capture?.captureId || "",
       title: document.querySelector("#titleInput")?.value || capture?.title || "AI 对话",
@@ -47,23 +44,25 @@
   }
 
   async function saveNow() {
-    if (applying || !capture?.captureId) return;
+    if (applying || !capture?.captureId || !dirty) return;
     const result = await chrome.storage.local.get(DRAFTS_KEY);
     const drafts = result[DRAFTS_KEY] && typeof result[DRAFTS_KEY] === "object" ? result[DRAFTS_KEY] : {};
     drafts[capture.captureId] = readDraft();
     const entries = Object.entries(drafts).sort((a, b) => String(b[1]?.updatedAt || "").localeCompare(String(a[1]?.updatedAt || ""))).slice(0, 12);
     await chrome.storage.local.set({ [DRAFTS_KEY]: Object.fromEntries(entries) });
+    dirty = false;
     showStatus(`整理状态已自动保存 · ${new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`);
   }
 
   function scheduleSave() {
+    dirty = true;
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => saveNow().catch(() => showStatus("自动保存暂时失败")), 450);
   }
 
   async function restoreDraft() {
-    const result = await chrome.storage.local.get(["rockwellPreviewPayload", "rockwellLastCapture", DRAFTS_KEY]);
-    capture = result.rockwellPreviewPayload || result.rockwellLastCapture;
+    const [captureResult, result] = await Promise.all([globalThis.RockwellCaptureStore.getPreviewCapture(), chrome.storage.local.get(DRAFTS_KEY)]);
+    capture = captureResult;
     if (!capture?.captureId) return;
     await waitUntilReady();
     const draft = result[DRAFTS_KEY]?.[capture.captureId];
@@ -98,15 +97,8 @@
       setChecked("metadataCheck", draft.metadata);
       setChecked("headerCheck", draft.header);
       setChecked("numbersCheck", draft.numbers);
-      const selected = new Set(Array.isArray(draft.selectedIds) ? draft.selectedIds : []);
-      const messages = capture.messages || [];
-      document.querySelectorAll('.message-card input[type="checkbox"]').forEach((checkbox, index) => {
-        const desired = selected.has(messages[index]?.id);
-        if (checkbox.checked !== desired) {
-          checkbox.checked = desired;
-          checkbox.dispatchEvent(new Event("change", { bubbles: true }));
-        }
-      });
+      const selectedIds = Array.isArray(draft.selectedIds) ? draft.selectedIds : [];
+      if (globalThis.RockwellPreviewSelection?.setSelectedIds) globalThis.RockwellPreviewSelection.setSelectedIds(selectedIds);
       showStatus(`已恢复 ${new Date(draft.updatedAt).toLocaleString("zh-CN")} 的整理状态`);
     } finally {
       applying = false;

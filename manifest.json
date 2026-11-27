@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "RockwellTowards",
   "short_name": "RockwellTowards",
-  "version": "0.4.3",
-  "description": "批量捕获并导出 AI 对话；修复 ChatGPT 档案图片/AI 生成图片解析与下载，刷新长对话档案并严格校验消息数，支持具体模型、最近记录和加速模式。",
+  "version": "1.0.0",
+  "description": "批量捕获并导出 AI 对话（ChatGPT / Claude / Gemini / DeepSeek / 智谱清言）；v1.0.0 首个正式版，功能承自 v0.8.0，补全文档与测试发布。",
   "permissions": [
     "activeTab",
     "tabs",
@@ -55,6 +55,8 @@
         "https://www.chatglm.cn/*"
       ],
       "js": [
+        "platform-adapters.js",
+        "content-core.js",
         "content.js"
       ],
       "run_at": "document_idle"

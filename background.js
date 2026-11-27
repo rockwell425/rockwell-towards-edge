@@ -1,9 +1,47 @@
 (() => {
   "use strict";
 
-  const MAX_IMAGE_BYTES = 40 * 1024 * 1024;
+  const MAX_IMAGE_BYTES = 32 * 1024 * 1024;
   const MAX_JSON_BYTES = 64 * 1024 * 1024;
   const CHATGPT_HOSTS = new Set(["chatgpt.com", "chat.openai.com"]);
+  const IMAGE_HOST_SUFFIXES = [
+    "oaiusercontent.com", "openai.com", "chatgpt.com",
+    "claudeusercontent.com", "anthropic.com", "claude.ai",
+    "googleusercontent.com", "ggpht.com", "google.com",
+    "bigmodel.cn", "chatglm.cn", "deepseek.com"
+  ];
+
+  function allowedImageUrl(value) {
+    try {
+      const url = new URL(value);
+      if (url.protocol !== "https:") return false;
+      const host = url.hostname.toLowerCase();
+      return IMAGE_HOST_SUFFIXES.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+    } catch {
+      return false;
+    }
+  }
+
+  function allowedSender(sender = {}) {
+    if (sender.id && sender.id === chrome.runtime.id && !sender.tab) return true;
+    const raw = sender.tab?.url || sender.url || "";
+    try {
+      const url = new URL(raw);
+      if (url.protocol === "chrome-extension:" && url.hostname === chrome.runtime.id) return true;
+      if (url.protocol !== "https:") return false;
+      const host = url.hostname.toLowerCase();
+      return CHATGPT_HOSTS.has(host) || ["claude.ai", "gemini.google.com", "chat.deepseek.com", "deepseek.com", "www.deepseek.com", "chatglm.cn", "www.chatglm.cn"].includes(host);
+    } catch {
+      return false;
+    }
+  }
+
+  function safeHeaders(headers = {}, allowAuthorization = false) {
+    const result = {};
+    if (allowAuthorization && typeof headers.Authorization === "string" && /^Bearer\s+[A-Za-z0-9._~+\/=-]+$/i.test(headers.Authorization.trim())) result.Authorization = headers.Authorization.trim();
+    return result;
+  }
+
 
   function arrayBufferToBase64(buffer) {
     const bytes = new Uint8Array(buffer);
@@ -29,6 +67,7 @@
 
   async function responseToImage(response, target, maxBytes) {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!allowedImageUrl(response.url || target)) throw new Error("图片重定向到了不允许的地址");
     const contentLength = Number(response.headers.get("content-length") || 0);
     if (contentLength && contentLength > maxBytes) throw new Error("图片超过大小限制");
     const buffer = await response.arrayBuffer();
@@ -47,7 +86,7 @@
 
   async function fetchImage(url, maxBytes = MAX_IMAGE_BYTES, headers = {}) {
     const target = String(url || "").trim();
-    if (!/^https?:\/\//i.test(target)) throw new Error("不是可下载的 HTTP 图片地址");
+    if (!allowedImageUrl(target)) throw new Error("不允许下载该图片地址");
     let lastError = null;
     for (const credentials of ["include", "omit"]) {
       try {
@@ -61,7 +100,7 @@
             signal: controller.signal,
             headers: {
               Accept: "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-              ...headers
+              ...safeHeaders(headers, allowedJsonUrl(target))
             }
           });
           return await responseToImage(response, target, maxBytes);
@@ -94,9 +133,10 @@
         credentials: "include",
         cache: "no-store",
         redirect: "follow",
-        headers: { Accept: "application/json", ...headers },
+        headers: { Accept: "application/json", ...safeHeaders(headers, true) },
         signal: controller.signal
       });
+      if (!allowedJsonUrl(response.url || url)) throw new Error("JSON 请求重定向到了不允许的地址");
       const length = Number(response.headers.get("content-length") || 0);
       if (length && length > MAX_JSON_BYTES) throw new Error("JSON 响应超过大小限制");
       const text = await response.text();
@@ -182,9 +222,10 @@
         cache: "no-store",
         redirect: "follow",
         signal: controller.signal,
-        headers: { Accept: "image/*,application/json,*/*", ...headers }
+        headers: { Accept: "image/*,application/json,*/*", ...safeHeaders(headers, true) }
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!allowedImageUrl(response.url || url) && !allowedJsonUrl(response.url || url)) throw new Error("资源请求重定向到了不允许的地址");
       const type = response.headers.get("content-type") || "";
       if (/^image\//i.test(type) || /octet-stream/i.test(type)) return await responseToImage(response, url, maxBytes);
       const text = await response.text();
@@ -232,7 +273,109 @@
     throw lastError || new Error("ChatGPT 图片资源解析失败");
   }
 
-  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  const MEDIA_DB_NAME = "RockwellTowardsMedia060";
+  const MEDIA_STORE_NAME = "media";
+
+  function openMediaDb() {
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open(MEDIA_DB_NAME, 1);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(MEDIA_STORE_NAME)) {
+          const store = db.createObjectStore(MEDIA_STORE_NAME, { keyPath: "id" });
+          store.createIndex("captureId", "captureId", { unique: false });
+        }
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error || new Error("媒体库打开失败"));
+    });
+  }
+
+  function dataUrlToBlob(dataUrl) {
+    const match = String(dataUrl || "").match(/^data:([^;,]+);base64,(.+)$/s);
+    if (!match) throw new Error("媒体数据格式无效");
+    const binary = atob(match[2]);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return new Blob([bytes], { type: match[1] || "application/octet-stream" });
+  }
+
+  async function storeMedia(message) {
+    const dataUrl = String(message.dataUrl || "");
+    if (!dataUrl.startsWith("data:image/")) throw new Error("只允许保存图片媒体");
+    const captureId = String(message.captureId || "").slice(0, 180);
+    const mediaId = String(message.mediaId || `${captureId}:${message.messageId || "message"}:${message.blockIndex || 0}`).slice(0, 512);
+    if (!captureId || !mediaId) throw new Error("媒体标识缺失");
+    const blob = dataUrlToBlob(dataUrl);
+    if (blob.size > MAX_IMAGE_BYTES) throw new Error("图片超过媒体库大小限制");
+    const db = await openMediaDb();
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(MEDIA_STORE_NAME, "readwrite");
+        tx.objectStore(MEDIA_STORE_NAME).put({ id: mediaId, captureId, blob, mime: blob.type, size: blob.size, updatedAt: Date.now() });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error("媒体保存失败"));
+        tx.onabort = () => reject(tx.error || new Error("媒体保存被中止"));
+      });
+    } finally { db.close(); }
+    return { ok: true, mediaId, mime: blob.type, size: blob.size };
+  }
+
+  async function getMedia(message) {
+    const mediaId = String(message.mediaId || "");
+    if (!mediaId) throw new Error("媒体标识缺失");
+    const db = await openMediaDb();
+    try {
+      const record = await new Promise((resolve, reject) => {
+        const request = db.transaction(MEDIA_STORE_NAME, "readonly").objectStore(MEDIA_STORE_NAME).get(mediaId);
+        request.onsuccess = () => resolve(request.result || null);
+        request.onerror = () => reject(request.error || new Error("媒体读取失败"));
+      });
+      if (!record?.blob) throw new Error("媒体已不存在");
+      const buffer = await record.blob.arrayBuffer();
+      return { ok: true, mediaId, dataUrl: `data:${record.mime || record.blob.type || "application/octet-stream"};base64,${arrayBufferToBase64(buffer)}`, mime: record.mime || record.blob.type || "", size: record.size || record.blob.size || buffer.byteLength };
+    } finally { db.close(); }
+  }
+
+  async function deleteCaptureMedia(captureId) {
+    const id = String(captureId || "");
+    if (!id) return { ok: true, deleted: 0 };
+    const db = await openMediaDb();
+    let deleted = 0;
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(MEDIA_STORE_NAME, "readwrite");
+        const index = tx.objectStore(MEDIA_STORE_NAME).index("captureId");
+        const request = index.openCursor(IDBKeyRange.only(id));
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) return;
+          cursor.delete(); deleted += 1; cursor.continue();
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error("媒体删除失败"));
+      });
+    } finally { db.close(); }
+    return { ok: true, deleted };
+  }
+
+  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (!allowedSender(sender)) {
+      if (/^ROCKWELL_/.test(String(message?.type || ""))) { sendResponse({ ok: false, error: "不允许的消息来源" }); return false; }
+      return false;
+    }
+    if (message?.type === "ROCKWELL_STORE_MEDIA") {
+      storeMedia(message).then(sendResponse).catch((error) => sendResponse({ ok: false, error: error?.message || String(error) }));
+      return true;
+    }
+    if (message?.type === "ROCKWELL_GET_MEDIA") {
+      getMedia(message).then(sendResponse).catch((error) => sendResponse({ ok: false, error: error?.message || String(error) }));
+      return true;
+    }
+    if (message?.type === "ROCKWELL_DELETE_CAPTURE_MEDIA") {
+      deleteCaptureMedia(message.captureId).then(sendResponse).catch((error) => sendResponse({ ok: false, error: error?.message || String(error) }));
+      return true;
+    }
     if (message?.type === "ROCKWELL_FETCH_IMAGE") {
       fetchImage(message.url, Math.max(1024, Math.min(Number(message.maxBytes) || MAX_IMAGE_BYTES, MAX_IMAGE_BYTES)), message.headers || {})
         .then(sendResponse)

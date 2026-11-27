@@ -105,3 +105,16 @@ button:disabled { cursor: not-allowed; opacity: .5; }
   .conversation-head { flex-direction: column; }
   .selection-actions { justify-content: flex-start; }
 }
+
+/* v0.6.0: long-conversation preview rendering */
+.snippet { display: -webkit-box; -webkit-line-clamp: 9; -webkit-box-orient: vertical; overflow: hidden; }
+.load-more-button { align-self: center; min-width: 220px; margin: 10px auto 18px; padding: 10px 18px; border: 1px solid #cfd4d8; border-radius: 10px; background: #fff; cursor: pointer; }
+.load-more-button:hover { background: #f5f6f7; }
+
+
+/* v0.7.0: fixed-window virtualized preview */
+.message-list { position: relative; display: block; height: calc(100vh - 168px); min-height: 420px; overflow: auto; contain: strict; overscroll-behavior: contain; padding-right: 4px; }
+.rw-virtual-canvas { position: relative; width: 100%; }
+.message-card.rw-virtual-card { position: absolute; top: 0; left: 0; right: 4px; height: 188px; overflow: hidden; margin: 0; will-change: transform; }
+.message-card.rw-virtual-card .snippet { -webkit-line-clamp: 7; }
+@media (max-width: 900px) { .message-list { height: 68vh; min-height: 360px; } }

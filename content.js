@@ -4,7 +4,7 @@
   var ORDER_HINTS = /* @__PURE__ */ new WeakMap();
   var IMAGE_DATA_CACHE = /* @__PURE__ */ new WeakMap();
   var MESSAGE_SNAPSHOT_CACHE = /* @__PURE__ */ new WeakMap();
-  var PLATFORM_DEFINITIONS = [
+  var PLATFORM_DEFINITIONS = globalThis.RockwellPlatformAdapters?.definitions || [
     {
       id: "chatgpt",
       platform: "ChatGPT",
@@ -124,6 +124,7 @@
     }
   }
   function detectPlatform(doc = document) {
+    if (globalThis.RockwellPlatformAdapters?.detect) return globalThis.RockwellPlatformAdapters.detect(doc);
     const hostname = hostnameFrom(doc);
     const exact = PLATFORM_DEFINITIONS.find((definition) => definition.hosts.includes(hostname));
     if (exact) return exact;
@@ -134,6 +135,7 @@
     return PLATFORM_DEFINITIONS[0];
   }
   function supportedHost(hostname = "") {
+    if (globalThis.RockwellPlatformAdapters?.supportedHost) return globalThis.RockwellPlatformAdapters.supportedHost(hostname);
     const host = String(hostname).toLowerCase();
     return PLATFORM_DEFINITIONS.some((definition) => definition.hosts.includes(host));
   }
@@ -406,7 +408,7 @@
     const mediaMode = options.mediaMode || "full";
     if (mediaMode === "link" || mediaMode === "none") return "";
     const maxDimension = mediaMode === "standard" ? 1600 : 3200;
-    const maxDataLength = mediaMode === "standard" ? 8e6 : 24e6;
+    const maxDataLength = mediaMode === "standard" ? 5e6 : 24e6;
     const scale = Math.min(1, maxDimension / Math.max(info.width, info.height));
     try {
       const canvas = image.ownerDocument.createElement("canvas");
@@ -415,7 +417,15 @@
       const context = canvas.getContext?.("2d");
       if (!context) return "";
       context.drawImage(image, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL("image/png", 0.92);
+      const hasTransparency = (() => {
+        const declared = String(info.src || "").toLowerCase();
+        return /\.(?:png|webp)(?:$|[?#])/.test(declared);
+      })();
+      const preferredType = mediaMode === "standard" && !hasTransparency ? "image/webp" : "image/png";
+      let dataUrl = canvas.toDataURL(preferredType, preferredType === "image/webp" ? 0.86 : undefined);
+      if (mediaMode === "standard" && dataUrl.length > maxDataLength && preferredType !== "image/webp") {
+        dataUrl = canvas.toDataURL("image/webp", 0.86);
+      }
       const result = dataUrl.length <= maxDataLength ? dataUrl : "";
       IMAGE_DATA_CACHE.set(image, { src: info.src, dataUrl: result });
       return result;
@@ -497,20 +507,21 @@
       await (image.decode ? image.decode() : new Promise((resolve, reject) => { image.onload = resolve; image.onerror = reject; }));
       const maxDimension = 1600;
       const scale = Math.min(1, maxDimension / Math.max(image.naturalWidth || 1, image.naturalHeight || 1));
-      if (scale >= 1 && dataUrl.length <= 8e6) return dataUrl;
+      if (scale >= 1 && dataUrl.length <= 5e6) return dataUrl;
       const canvas = document.createElement("canvas");
       canvas.width = Math.max(1, Math.round((image.naturalWidth || 1) * scale));
       canvas.height = Math.max(1, Math.round((image.naturalHeight || 1) * scale));
       canvas.getContext("2d")?.drawImage(image, 0, 0, canvas.width, canvas.height);
-      const result = canvas.toDataURL("image/png", 0.92);
-      return result.length <= 10e6 ? result : dataUrl;
+      let result = canvas.toDataURL("image/webp", 0.86);
+      if (!/^data:image\/webp/i.test(result)) result = canvas.toDataURL("image/jpeg", 0.86);
+      return result.length <= 6e6 ? result : dataUrl;
     } catch {
       return dataUrl;
     }
   }
   async function hydrateImageBlock(block, options = {}) {
     if (!block || block.type !== "image" || block.dataUrl || options.mediaMode === "link" || options.mediaMode === "none") return block;
-    const maxBytes = options.mediaMode === "full" ? 36 * 1024 * 1024 : 18 * 1024 * 1024;
+    const maxBytes = options.mediaMode === "full" ? 32 * 1024 * 1024 : 10 * 1024 * 1024;
     const candidates = (options.mediaMode === "full" ? [block.originalSrc, block.src, block.renderedSrc] : [block.renderedSrc, block.src, block.originalSrc])
       .map((value) => String(value || "").trim()).filter((value, index, array) => value && array.indexOf(value) === index);
     let lastError = null;
@@ -758,7 +769,7 @@
     if (!platformMessages.length && generic.length) extractor = "Generic Semantic Fallback";
     if (!selected.length) extractor = "No Match";
     return {
-      version: "0.4.3",
+      version: "0.8.0",
       platform: platform.platform,
       platformId: platform.id,
       hostname: hostnameFrom(root.ownerDocument || root),
@@ -798,7 +809,8 @@
       deepseek: [".afa34042.e37a04e4.e0a1edb7", '[aria-current="page"]', "main h1"],
       glm: ['[data-testid="conversation-title"]', '[aria-current="page"]', "main h1", "main h2"]
     };
-    for (const selector of selectorsByPlatform[platform.id] || ["main h1"]) {
+    const configuredTitleSelectors = globalThis.RockwellPlatformAdapters?.titleSelectors?.(platform.id) || selectorsByPlatform[platform.id] || ["main h1"];
+    for (const selector of configuredTitleSelectors) {
       const text = safeQueryAll(doc, selector).map((node) => normalizeText(node.textContent || "")).find((value) => value && value.length < 160 && value.toLowerCase() !== platform.platform.toLowerCase());
       if (text) return text;
     }
@@ -898,7 +910,8 @@
       deepseek: ['[data-testid*="model" i]', "[data-model]", '[aria-label*="model" i]', 'header button[aria-haspopup="menu"]', 'main button[aria-pressed="true"]', "main button"],
       glm: ['[data-testid*="model" i]', '[data-test-id*="model" i]', "[data-model]", '[aria-label*="model" i]', '[aria-label*="GLM" i]', 'header button[aria-haspopup="menu"]', "header button", 'main button[aria-pressed="true"]']
     };
-    for (const selector of configs[platform.id] || []) {
+    const configuredModelSelectors = globalThis.RockwellPlatformAdapters?.modelSelectors?.(platform.id) || configs[platform.id] || [];
+    for (const selector of configuredModelSelectors) {
       for (const node of safeQueryAll(root, selector)) {
         for (const value of modelTextValues(node)) {
           const label = modelMatchFromText(value, platform);
@@ -1283,7 +1296,7 @@
   }
 
   // src/content.js
-  var VERSION = "0.4.3";
+  var VERSION = "0.8.0";
   var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   var activeCapture = null;
   function currentPlatform() {
@@ -1320,93 +1333,6 @@
     } catch {
       return "";
     }
-  }
-  function getScrollableAncestors(element) {
-    const result = [];
-    let current = element?.parentElement;
-    while (current && current !== document.body) {
-      const style = getComputedStyle(current);
-      if (/(auto|scroll|overlay)/.test(style.overflowY) && current.scrollHeight > current.clientHeight + 120) result.push(current);
-      current = current.parentElement;
-    }
-    return result;
-  }
-  function scoreScrollable(element, platform, extractionMode) {
-    if (!element) return -1;
-    const messageCount = getMessageElements(element, platform, { mode: extractionMode }).length;
-    const area = Math.max(1, element.clientHeight * element.clientWidth);
-    return messageCount * 1e6 + area;
-  }
-  function findBestScrollable(platform, extractionMode) {
-    const messages = getMessageElements(document, platform, { mode: extractionMode });
-    const anchor = messages.at(-1) || document.querySelector("main") || document.body;
-    const ancestors = getScrollableAncestors(anchor);
-    if (ancestors.length) return ancestors.sort((a, b) => scoreScrollable(b, platform, extractionMode) - scoreScrollable(a, platform, extractionMode))[0];
-    const candidates = Array.from(document.querySelectorAll("main, section, div")).filter((element) => {
-      const style = getComputedStyle(element);
-      return /(auto|scroll|overlay)/.test(style.overflowY) && element.scrollHeight > element.clientHeight + 120;
-    });
-    candidates.sort((a, b) => scoreScrollable(b, platform, extractionMode) - scoreScrollable(a, platform, extractionMode));
-    return candidates[0] || null;
-  }
-  function createScrollAdapter(platform, extractionMode) {
-    const element = findBestScrollable(platform, extractionMode);
-    if (element) {
-      return {
-        kind: "element",
-        element,
-        get top() {
-          return element.scrollTop;
-        },
-        get max() {
-          return Math.max(0, element.scrollHeight - element.clientHeight);
-        },
-        get viewport() {
-          return element.clientHeight || window.innerHeight;
-        },
-        setTop(value) {
-          element.scrollTop = Math.max(0, Math.min(value, this.max));
-        },
-        signature() {
-          return `${Math.round(element.scrollTop)}:${element.scrollHeight}:${element.clientHeight}`;
-        }
-      };
-    }
-    const scrollingElement = document.scrollingElement || document.documentElement;
-    return {
-      kind: "document",
-      element: scrollingElement,
-      get top() {
-        return window.scrollY || scrollingElement.scrollTop || 0;
-      },
-      get max() {
-        return Math.max(0, scrollingElement.scrollHeight - window.innerHeight);
-      },
-      get viewport() {
-        return window.innerHeight;
-      },
-      setTop(value) {
-        window.scrollTo({ top: Math.max(0, Math.min(value, this.max)), behavior: "auto" });
-      },
-      signature() {
-        return `${Math.round(this.top)}:${scrollingElement.scrollHeight}:${window.innerHeight}`;
-      }
-    };
-  }
-  function stopReason(session) {
-    if (session.cancelled) return "cancelled";
-    if (Date.now() - session.startedAt >= session.maxDurationMs) return "timeout";
-    return "";
-  }
-  async function waitForPageSettle(session, delay = 420) {
-    const speedFactor = session.speedMode === "fast" ? 0.42 : session.speedMode === "balanced" ? 0.7 : 1;
-    const adjustedDelay = Math.max(80, Math.round(delay * speedFactor));
-    const end = Date.now() + adjustedDelay;
-    while (Date.now() < end) {
-      if (stopReason(session)) return;
-      await sleep(Math.min(70, end - Date.now()));
-    }
-    if (!stopReason(session) && !document.hidden) await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   }
   function mergeMediaBlocks(primary = [], secondary = []) {
     const result = [...primary];
@@ -1445,81 +1371,20 @@
       captureSource: [existing.captureSource, incoming.captureSource].filter(Boolean).filter((value, index, array) => array.indexOf(value) === index).join("+") || "dom"
     };
   }
-  var MessageCollector = class {
-    constructor(platform, extractionMode, captureOptions = {}) {
-      this.platform = platform;
-      this.extractionMode = extractionMode;
-      this.captureOptions = captureOptions;
-      this.map = /* @__PURE__ */ new Map();
-      this.orderIndex = /* @__PURE__ */ new Map();
-      this.fingerprintIndex = /* @__PURE__ */ new Map();
-      this.sequence = 0;
-      this.duplicates = 0;
-      this.updates = 0;
-    }
-    fingerprint(message) {
-      return `${message.role}:${fnv1a(normalizeText(message.plainText || ""))}`;
-    }
-    indexMessage(message) {
-      if (Number.isFinite(message.order)) this.orderIndex.set(`${message.role}:${message.order}`, message.id);
-      const fingerprint = this.fingerprint(message);
-      const ids = this.fingerprintIndex.get(fingerprint) || [];
-      if (!ids.includes(message.id)) ids.push(message.id);
-      this.fingerprintIndex.set(fingerprint, ids);
-    }
-    resolveExistingId(message) {
-      if (this.map.has(message.id)) return message.id;
-      if (Number.isFinite(message.order)) {
-        const byOrder = this.orderIndex.get(`${message.role}:${message.order}`);
-        if (byOrder && this.map.has(byOrder)) return byOrder;
-      }
-      const ids = this.fingerprintIndex.get(this.fingerprint(message)) || [];
-      if (ids.length === 1 && this.map.has(ids[0])) return ids[0];
-      return "";
-    }
-    addMessage(message) {
-      if (!message?.plainText) return false;
-      const existingId = this.resolveExistingId(message);
-      if (!existingId) {
-        const record = { ...message, sequence: this.sequence++ };
-        this.map.set(record.id, record);
-        this.indexMessage(record);
-        return true;
-      }
-      this.duplicates += 1;
-      const existing = this.map.get(existingId);
-      const merged = mergeCapturedMessage(existing, { ...message, id: existingId });
-      if (messageRichness(merged) >= messageRichness(existing) || JSON.stringify(merged.blocks) !== JSON.stringify(existing.blocks)) {
-        this.map.set(existingId, merged);
-        this.updates += 1;
-      }
-      return false;
-    }
-    addMessages(messages = []) {
-      let added = 0;
-      for (const message of messages) if (this.addMessage(message)) added += 1;
-      return added;
-    }
-    addVisible() {
-      return this.addMessages(extractVisibleMessages(document, this.platform, { ...this.captureOptions, mode: this.extractionMode }).map((message) => ({ ...message, captureSource: "dom" })));
-    }
-    values() {
-      return Array.from(this.map.values()).sort((a, b) => {
-        if (Number.isFinite(a.order) && Number.isFinite(b.order) && a.order !== b.order) return a.order - b.order;
-        return a.sequence - b.sequence;
-      }).map(({ sequence, ...message }) => message);
-    }
-    stats() {
-      const values = this.values();
-      return {
-        total: values.length,
-        user: values.filter((m) => m.role === "user").length,
-        assistant: values.filter((m) => m.role === "assistant").length,
-        duplicates: this.duplicates,
-        updates: this.updates
-      };
-    }
-  };
+  function blockSignature(block) {
+    if (!block) return "";
+    if (block.type === "image") return `image:${block.dataUrl ? fnv1a(block.dataUrl.slice(0, 4096) + block.dataUrl.length) : block.originalSrc || block.src || block.assetPointer || block.alt || ""}`;
+    if (block.type === "attachment") return `attachment:${block.href || block.name || ""}`;
+    return `${block.type || "text"}:${fnv1a(block.text || block.code || block.plainText || JSON.stringify(block.runs || []))}`;
+  }
+  function blocksEquivalent(left = [], right = []) {
+    if (left === right) return true;
+    if (left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) if (blockSignature(left[i]) !== blockSignature(right[i])) return false;
+    return true;
+  }
+  const { createScrollAdapter, stopReason, waitForPageSettle } = globalThis.RockwellCaptureCore.createScrollTools({ getMessageElements, sleep });
+  var MessageCollector = globalThis.RockwellCaptureCore.createMessageCollector({ fnv1a, normalizeText, mergeCapturedMessage, blocksEquivalent, messageRichness, extractVisibleMessages, snapshotMessage, setHint, inferRoleFromElement, safeQueryAll });
   function emitProgress(session, phase, current, total, detail) {
     const stats = session.collector.stats();
     try {
@@ -1543,7 +1408,7 @@
     const resolvedModelLabel = session.modelOverride || summarizeModelLabel(messages, session.platform);
     for (const message of messages) if (message.role === "assistant" && !message.modelLabel) message.modelLabel = resolvedModelLabel;
     return {
-      schemaVersion: 5,
+      schemaVersion: 6,
       appVersion: VERSION,
       captureId: session.id,
       captureStatus: status,
@@ -1587,6 +1452,7 @@
           archiveImageCount: session.archive?.imageCount || 0,
           archiveAttachmentCount: session.archive?.attachmentCount || 0,
           archiveNodeCount: session.archive?.rawNodeCount || null,
+          resumedCheckpointCount: session.resumedCheckpointCount || 0,
           archiveError: session.archive?.ok ? "" : session.archive?.error || session.archive?.reason || ""
         }
       },
@@ -1595,6 +1461,38 @@
   }
   var HISTORY_INDEX_KEY = "rockwellCaptureHistoryIndex";
   var HISTORY_RECORD_PREFIX = "rockwellCaptureHistory:";
+  async function externalizePayloadMedia(payload) {
+    if (!payload?.captureId || !Array.isArray(payload.messages)) return payload;
+    const jobs = [];
+    const messages = payload.messages.map((message, messageIndex) => ({
+      ...message,
+      blocks: (message.blocks || []).map((block, blockIndex) => {
+        if (block.type !== "image" || !block.dataUrl) return block;
+        const clone = { ...block };
+        jobs.push({ clone, dataUrl: block.dataUrl, messageId: message.id || `message-${messageIndex}`, blockIndex });
+        return clone;
+      })
+    }));
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < jobs.length) {
+        const job = jobs[cursor++];
+        try {
+          const mediaId = `${payload.captureId}:${job.messageId}:${job.blockIndex}`;
+          const result = await chrome.runtime.sendMessage({ type: "ROCKWELL_STORE_MEDIA", captureId: payload.captureId, mediaId, messageId: job.messageId, blockIndex: job.blockIndex, dataUrl: job.dataUrl });
+          if (result?.ok && result.mediaId) {
+            job.clone.mediaId = result.mediaId;
+            job.clone.mediaMime = result.mime || job.clone.mime || "";
+            job.clone.mediaSize = result.size || 0;
+            job.clone.dataUrl = "";
+            job.clone.fetchStatus = "blob-stored";
+          }
+        } catch {}
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(3, jobs.length) }, worker));
+    return { ...payload, messages, mediaStorage: jobs.length ? "indexeddb-blob+fallback" : "none" };
+  }
   async function archiveCapture(payload) {
     if (!payload?.captureId || !Array.isArray(payload.messages)) return;
     try {
@@ -1620,23 +1518,49 @@
       };
       const previous = Array.isArray(stored[HISTORY_INDEX_KEY]) ? stored[HISTORY_INDEX_KEY] : [];
       const index = [summary, ...previous.filter((item) => item?.id !== payload.captureId)].slice(0, limit);
-      const removed = previous.filter((item) => !index.some((kept) => kept.id === item?.id)).map((item) => item?.recordKey).filter(Boolean);
-      await chrome.storage.local.set({ [recordKey]: payload, [HISTORY_INDEX_KEY]: index });
+      const removedSummaries = previous.filter((item) => !index.some((kept) => kept.id === item?.id));
+      const removed = removedSummaries.map((item) => item?.recordKey).filter(Boolean);
+      const storedPayload = await externalizePayloadMedia(payload);
+      await chrome.storage.local.set({ [recordKey]: storedPayload, [HISTORY_INDEX_KEY]: index });
       if (removed.length) await chrome.storage.local.remove(removed);
+      for (const item of removedSummaries) { try { await chrome.runtime.sendMessage({ type: "ROCKWELL_DELETE_CAPTURE_MEDIA", captureId: item.id }); } catch {} }
+      return summary;
     } catch {
+      return null;
     }
   }
   async function saveCheckpoint(session, force = false) {
     const now = Date.now();
-    if (!force && now - session.lastCheckpointAt < 2400) return;
+    const revision = `${session.collector.map.size}:${session.collector.updates}`;
+    if (!force && (now - session.lastCheckpointAt < 12000 || revision === session.lastCheckpointRevision)) return;
     session.lastCheckpointAt = now;
+    session.lastCheckpointRevision = revision;
     try {
       await chrome.storage.local.set({
         rockwellActiveCapture: {
           sourceUrl: location.href,
           captureId: session.id,
           updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
-          payload: makePayload(session, "in-progress")
+          payload: {
+            schemaVersion: 6,
+            appVersion: VERSION,
+            captureId: session.id,
+            captureStatus: "in-progress",
+            partial: true,
+            platform: session.platform.platform,
+            platformId: session.platform.id,
+            title: session.archive?.title || detectConversationTitle(document, session.platform),
+            sourceUrl: location.href,
+            startedAt: new Date(session.startedAt).toISOString(),
+            elapsedMs: now - session.startedAt,
+            userMessageCount: session.collector.userCount,
+            assistantMessageCount: session.collector.assistantCount,
+            messages: session.collector.values().map((message) => ({
+              ...message,
+              blocks: (message.blocks || []).map((block) => block.type === "image" && block.dataUrl ? { ...block, dataUrl: "", fetchStatus: "checkpoint-link" } : block)
+            })),
+            checkpointOnly: true
+          }
         }
       });
     } catch {
@@ -1706,6 +1630,12 @@
     const archive = platform.id === "chatgpt" ? await loadChatGptArchive(platform, options) : { ok: false, reason: "not-chatgpt", messages: [] };
     if (initialMessages.length === 0 && !archive.messages?.length) throw new Error(`没有识别到 ${platform.platform} 对话消息。请确认已打开具体对话；仍有问题时可运行兼容性检查。`);
     const modelOverride = normalizeText(options.modelLabelOverride || "") || await readModelOverride(platform);
+    let previousCheckpoint = null;
+    try {
+      const storedCheckpoint = await chrome.storage.local.get("rockwellActiveCapture");
+      const candidate = storedCheckpoint.rockwellActiveCapture;
+      if (candidate?.sourceUrl && normalizedConversationUrl(candidate.sourceUrl) === normalizedConversationUrl(location.href) && Array.isArray(candidate.payload?.messages) && candidate.payload?.checkpointOnly) previousCheckpoint = candidate.payload;
+    } catch {}
     const session = {
       id: `rw-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       platform,
@@ -1718,6 +1648,7 @@
       maxDurationMs: Math.max(15e3, Math.min(Number(options.maxDurationMs) || 9e5, 18e5)),
       cancelled: false,
       lastCheckpointAt: 0,
+      lastCheckpointRevision: "",
       adapter: null,
       originalTop: 0,
       originalMax: 0,
@@ -1725,17 +1656,36 @@
       archive,
       missingArchiveIds: [],
       extraDomMessages: [],
-      observer: null
+      observer: null,
+      resumedCheckpointCount: 0
     };
     activeCapture = session;
     if (archive.messages?.length) {
       session.collector.addMessages(archive.messages);
       emitProgress(session, "archive", archive.messages.length, archive.messages.length, `已从 ChatGPT 对话档案读取 ${archive.messages.length} 条，正在补充页面图片与格式`);
     }
+    if (previousCheckpoint?.messages?.length) {
+      session.resumedCheckpointCount = previousCheckpoint.messages.length;
+      session.collector.addMessages(previousCheckpoint.messages.map((message) => ({ ...message, captureSource: [message.captureSource, "checkpoint-resume"].filter(Boolean).join("+") })));
+      emitProgress(session, "resume", session.resumedCheckpointCount, session.resumedCheckpointCount, `已恢复上次中断的 ${session.resumedCheckpointCount} 条消息，继续去重补全`);
+    }
     session.collector.addVisible();
     try {
       const observeRoot = document.querySelector("main") || document.body;
-      session.observer = new MutationObserver(() => session.collector.addVisible());
+      let observerTimer = null;
+      const pendingMutationNodes = /* @__PURE__ */ new Set();
+      session.observer = new MutationObserver((mutations) => {
+        if (session.cancelled) return;
+        for (const mutation of mutations) for (const node of mutation.addedNodes || []) pendingMutationNodes.add(node);
+        if (!pendingMutationNodes.size || observerTimer) return;
+        observerTimer = setTimeout(() => {
+          observerTimer = null;
+          if (session.cancelled) return;
+          const nodes = Array.from(pendingMutationNodes);
+          pendingMutationNodes.clear();
+          session.collector.addMutationNodes(nodes);
+        }, 120);
+      });
       session.observer.observe(observeRoot, { childList: true, subtree: true });
     } catch {
       session.observer = null;
@@ -1786,8 +1736,11 @@
       );
       await saveCheckpoint(session, true);
       const payload = makePayload(session, status);
-      await chrome.storage.local.set({ rockwellLastCapture: payload });
-      await archiveCapture(payload);
+      const summary = await archiveCapture(payload);
+      if (summary?.recordKey) {
+        await chrome.storage.local.set({ rockwellLastCaptureRef060: { captureId: payload.captureId, recordKey: summary.recordKey, sourceUrl: payload.sourceUrl, updatedAt: payload.capturedAt } });
+        await chrome.storage.local.remove("rockwellLastCapture");
+      }
       return payload;
     } finally {
       try { session.observer?.disconnect(); } catch {}

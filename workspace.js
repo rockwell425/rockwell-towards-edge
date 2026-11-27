@@ -15,7 +15,7 @@
   const $ = (id) => document.getElementById(id);
   const ui = {
     refreshTabsButton: $("refreshTabsButton"), tabSummary: $("tabSummary"), tabList: $("tabList"),
-    concurrencySelect: $("concurrencySelect"), speedMode: $("speedMode"), mediaMode: $("mediaMode"), autoScroll: $("autoScroll"), splitMessages: $("splitMessages"),
+    concurrencySelect: $("concurrencySelect"), speedMode: $("speedMode"), mediaMode: $("mediaMode"), autoScroll: $("autoScroll"), splitMessages: $("splitMessages"), retryCount: $("retryCount"),
     includeUserImages: $("includeUserImages"), includeAiImages: $("includeAiImages"), includeAttachments: $("includeAttachments"),
     formatDocx: $("formatDocx"), formatMarkdown: $("formatMarkdown"), formatJson: $("formatJson"),
     selectAllTabsButton: $("selectAllTabsButton"), selectNoTabsButton: $("selectNoTabsButton"), startBatchButton: $("startBatchButton"), cancelBatchButton: $("cancelBatchButton"),
@@ -67,6 +67,7 @@
       mediaMode: ui.mediaMode.value,
       autoScroll: ui.autoScroll.value === "true",
       splitMessages: Math.max(0, Number(ui.splitMessages.value) || 0),
+      retryCount: Math.max(0, Math.min(3, Number(ui.retryCount.value) || 0)),
       includeUserImages: ui.includeUserImages.checked,
       includeAiImages: ui.includeAiImages.checked,
       includeAttachments: ui.includeAttachments.checked,
@@ -86,6 +87,7 @@
     if (["link", "standard", "full", "none"].includes(settings.mediaMode)) ui.mediaMode.value = settings.mediaMode;
     if (typeof settings.autoScroll === "boolean") ui.autoScroll.value = String(settings.autoScroll);
     if ([0, 500, 1000, 2000].includes(Number(settings.splitMessages))) ui.splitMessages.value = String(settings.splitMessages);
+    if ([0, 1, 2, 3].includes(Number(settings.retryCount))) ui.retryCount.value = String(settings.retryCount);
     for (const key of ["includeUserImages", "includeAiImages", "includeAttachments"]) {
       if (typeof settings[key] === "boolean") ui[key].checked = settings[key];
     }
@@ -105,7 +107,7 @@
     } catch (error) {
       if (!/Receiving end does not exist|Could not establish connection|message port closed/i.test(error?.message || String(error))) throw error;
     }
-    await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+    await chrome.scripting.executeScript({ target: { tabId }, files: ["platform-adapters.js", "content-core.js", "content.js"] });
     await new Promise((resolve) => setTimeout(resolve, 100));
     const response = await chrome.tabs.sendMessage(tabId, { type: "ROCKWELL_PING" });
     if (!response?.ok) throw new Error("无法向该标签页注入 RockwellTowards。请刷新该 AI 对话页面后重试。");
@@ -255,11 +257,12 @@
     const options = { template: "reading", pageSize: "A4", showMetadata: true, showHeader: true, showMessageNumbers: true, marginMm: 15 };
     if (formats.docx) {
       if (!core?.buildDocx) throw new Error("DOCX 生成核心未加载");
+      const docxCapture = await globalThis.RockwellCaptureStore.hydrateMedia(capture);
       const split = Math.max(0, Number(formats.splitMessages) || 0);
-      const chunks = split ? Array.from({ length: Math.ceil((capture.messages?.length || 0) / split) }, (_, index) => (capture.messages || []).slice(index * split, (index + 1) * split)) : [capture.messages || []];
+      const chunks = split ? Array.from({ length: Math.ceil((docxCapture.messages?.length || 0) / split) }, (_, index) => (docxCapture.messages || []).slice(index * split, (index + 1) * split)) : [docxCapture.messages || []];
       for (let index = 0; index < chunks.length; index += 1) {
-        const part = sliceCapture(capture, chunks[index]);
-        const blob = await core.buildDocx(part, options);
+        const part = sliceCapture(docxCapture, chunks[index]);
+        const blob = globalThis.RockwellDocxWorker?.buildDocx ? await globalThis.RockwellDocxWorker.buildDocx(part, options) : await core.buildDocx(part, options);
         const suffix = chunks.length > 1 ? `_第${String(index + 1).padStart(2, "0")}卷` : "";
         downloadBlob(blob, `${base}${suffix}.docx`);
         await new Promise((resolve) => setTimeout(resolve, 300));
@@ -271,7 +274,8 @@
       await new Promise((resolve) => setTimeout(resolve, 180));
     }
     if (formats.json) {
-      downloadBlob(new Blob([JSON.stringify(capture, null, 2)], { type: "application/json;charset=utf-8" }), `${base}.json`);
+      const portableCapture = await globalThis.RockwellCaptureStore.hydrateMedia(capture);
+      downloadBlob(new Blob([JSON.stringify(portableCapture, null, 2)], { type: "application/json;charset=utf-8" }), `${base}.json`);
       await new Promise((resolve) => setTimeout(resolve, 180));
     }
   }
@@ -283,10 +287,25 @@
     task.detail = "准备读取页面";
     renderTasks();
     try {
-      await ensureContentScript(task.tabId);
-      const response = await chrome.tabs.sendMessage(task.tabId, { type: "ROCKWELL_CAPTURE", options: captureOptions(settings) });
-      if (!response?.ok) throw new Error(response?.error || "捕获失败");
-      const capture = response.payload;
+      let capture = null;
+      let lastCaptureError = null;
+      for (let attempt = 0; attempt <= settings.retryCount && !cancelRequested; attempt += 1) {
+        try {
+          await ensureContentScript(task.tabId);
+          const response = await chrome.tabs.sendMessage(task.tabId, { type: "ROCKWELL_CAPTURE", options: captureOptions(settings) });
+          if (!response?.ok) throw new Error(response?.error || "捕获失败");
+          capture = response.payload;
+          break;
+        } catch (error) {
+          lastCaptureError = error;
+          if (attempt >= settings.retryCount || cancelRequested) break;
+          task.detail = `捕获失败，准备第 ${attempt + 1} 次重试：${error?.message || error}`;
+          task.progress = Math.max(2, task.progress - 8);
+          renderTasks();
+          await new Promise((resolve) => setTimeout(resolve, 900 + attempt * 600));
+        }
+      }
+      if (!capture) throw lastCaptureError || new Error("捕获失败");
       task.title = capture.title || task.title;
       task.modelLabel = capture.modelLabel || task.modelLabel;
       const completeness = capture.diagnostics?.completeness;
@@ -370,14 +389,13 @@
   async function deleteHistoryRecord(summary) {
     const stored = await chrome.storage.local.get(HISTORY_INDEX_KEY);
     const index = (stored[HISTORY_INDEX_KEY] || []).filter((item) => item.id !== summary.id);
-    await chrome.storage.local.remove(summary.recordKey);
+    await globalThis.RockwellCaptureStore.deleteCapture({ captureId: summary.id, recordKey: summary.recordKey });
     await chrome.storage.local.set({ [HISTORY_INDEX_KEY]: index });
     await loadHistory();
   }
 
   async function openHistoryPreview(summary) {
-    const capture = await loadRecord(summary);
-    await chrome.storage.local.set({ rockwellLastCapture: capture, rockwellPreviewPayload: capture });
+    await globalThis.RockwellCaptureStore.setPreviewRef({ captureId: summary.id, recordKey: summary.recordKey, sourceUrl: summary.sourceUrl });
     await chrome.tabs.create({ url: chrome.runtime.getURL("preview.html") });
   }
 
@@ -446,6 +464,7 @@
     const stored = await chrome.storage.local.get(HISTORY_INDEX_KEY);
     const index = Array.isArray(stored[HISTORY_INDEX_KEY]) ? stored[HISTORY_INDEX_KEY] : [];
     await chrome.storage.local.remove([HISTORY_INDEX_KEY, ...index.map((item) => item.recordKey).filter(Boolean)]);
+    await Promise.all(index.map((item) => globalThis.RockwellCaptureStore.deleteCapture({ captureId: item.id }).catch(() => {})));
     await loadHistory();
     toast("最近记录已清空");
   }
@@ -458,7 +477,7 @@
   ui.refreshHistoryButton.addEventListener("click", loadHistory);
   ui.clearHistoryButton.addEventListener("click", clearHistory);
   ui.historyLimit.addEventListener("change", async () => { await saveSettings(); toast("保留数量会在下一次捕获后生效"); });
-  [ui.concurrencySelect, ui.speedMode, ui.mediaMode, ui.autoScroll, ui.splitMessages, ui.includeUserImages, ui.includeAiImages, ui.includeAttachments, ui.formatDocx, ui.formatMarkdown, ui.formatJson]
+  [ui.concurrencySelect, ui.speedMode, ui.mediaMode, ui.autoScroll, ui.splitMessages, ui.retryCount, ui.includeUserImages, ui.includeAiImages, ui.includeAttachments, ui.formatDocx, ui.formatMarkdown, ui.formatJson]
     .forEach((element) => element.addEventListener("change", () => saveSettings().catch(() => {})));
 
   (async () => {
